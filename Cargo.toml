@@ -18,6 +18,7 @@ exclude = [
     "hil-test/tests-hil-fw",
     "hil-test/tests-hil-fw-l072",
     "hil-test/relay-icd",
+    "hil-test/device-steps",
 ]
 resolver = "2"
 

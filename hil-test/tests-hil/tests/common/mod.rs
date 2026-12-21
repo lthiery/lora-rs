@@ -3,14 +3,15 @@
 //! suite binary (scenarios.rs = NUCLEO-WL55JC, scenarios_l072.rs =
 //! B-L072Z-LRWAN1) registering the same drivers against its firmware crate.
 
-use banc_host::expect::expect_matching;
-use banc_host::{DeviceSuite, DeviceTest, Failed, TestCx};
-use lora_hil_harness::{
-    Harness, HarnessEvent, JoinAcceptParams, JoinPolicy, RxWindow, UplinkResponse,
-};
+use banc_host::{DeviceSuite, DeviceTest, Failed, Rig, TestCx};
+use lora_hil_device_steps::{HEARTBEAT, HEARTBEAT_FPORT};
+use lora_hil_harness::Harness;
+use lora_hil_harness::checks::{self, Events};
+use lora_hil_harness::network::{HarnessEvent, JoinPolicy, NetworkConfig, RxWindow};
+use lora_hil_harness::region::Region;
+use lora_hil_harness::scenarios::dl_settings;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Firmware crate to build/flash; the env var overrides for CI, where the
 /// device tests come from the workflow's checkout rather than the bench one.
@@ -30,12 +31,24 @@ pub fn device_suite(env_var: &str, default_crate_dir: String, target: &str) -> D
     suite
 }
 
+/// Where the bench gateway's packet forwarder sends its uplinks: the address
+/// of the rig's `gateway` instrument, or :1730 on every interface. Rigs that
+/// share a host need distinct ports.
+fn gateway_addr(rig: &Rig) -> Result<SocketAddr, Failed> {
+    match rig.config.instrument("gateway").and_then(|gw| gw.address.as_deref()) {
+        Some(addr) => {
+            addr.parse().map_err(|e| Failed::from(format!("rig gateway address '{addr}': {e}")))
+        }
+        None => Ok(SocketAddr::from(([0, 0, 0, 0], 1730))),
+    }
+}
+
 /// The network-side fixture for one scenario: the Semtech-UDP harness running
 /// as a task, its events teed into banc evidence on the way to the test.
-/// Dropping it aborts the harness task, releasing port 1730 for the next
+/// Dropping it aborts the harness task, releasing its port for the next
 /// scenario (they share one process under the banc runner).
 pub struct Net {
-    pub events: UnboundedReceiver<HarnessEvent>,
+    pub events: Events,
     harness_task: tokio::task::JoinHandle<()>,
     /// On remote rigs (a "relay" assistant in the rig config), the pump
     /// carrying gateway datagrams between the rig daemon and our local
@@ -50,39 +63,29 @@ impl Drop for Net {
 }
 
 impl Net {
-    pub async fn bind(
-        cx: &TestCx,
-        policy: JoinPolicy,
-        join_params: Option<JoinAcceptParams>,
-        uplink_response: Option<UplinkResponse>,
-    ) -> Result<Net, Failed> {
-        let addr = SocketAddr::from(([0, 0, 0, 0], 1730));
+    pub async fn bind(cx: &TestCx, config: NetworkConfig) -> Result<Net, Failed> {
+        let addr = gateway_addr(&cx.rig)?;
         // The previous scenario's harness task releases the socket at its
         // first poll after abort; absorb that race with a short retry.
         let mut attempt = 0;
         let (mut harness, raw_events) = loop {
             // The bind error is not Send; stringify it before awaiting.
-            let err = match Harness::bind(addr).await {
+            let err = match Harness::bind(addr, config.clone()).await {
                 Ok(pair) => break pair,
                 Err(e) => e.to_string(),
             };
             if attempt >= 10 {
                 return Err(Failed::from(format!(
-                    "cannot bind :1730 (standalone harness still running?): {err}"
+                    "cannot bind {addr} (another harness still running?): {err}"
                 )));
             }
             attempt += 1;
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        harness.policy = policy;
-        if let Some(params) = join_params {
-            harness.join_params = params;
-        }
-        harness.uplink_response = uplink_response;
         let harness_task = tokio::spawn(async move { harness.run().await });
 
         // Remote rig: gateway datagrams arrive via the rig daemon rather
-        // than directly on :1730. The pump is per-scenario like the harness;
+        // than directly on our port. The pump is per-scenario like the harness;
         // the daemon replays its peer table to each fresh connection.
         let relay = match cx.rig.config.assistant("relay") {
             Some(_) => {
@@ -91,7 +94,7 @@ impl Net {
                     .assistant("relay")
                     .await
                     .map_err(|e| Failed::from(format!("connecting to rig daemon: {e}")))?;
-                let harness_addr = SocketAddr::from(([127, 0, 0, 1], 1730));
+                let harness_addr = SocketAddr::from(([127, 0, 0, 1], addr.port()));
                 Some(
                     lora_hil_harness::relay::RelayPump::start(node, harness_addr)
                         .await
@@ -139,47 +142,54 @@ impl Net {
         deadline: Duration,
         pred: impl FnMut(&HarnessEvent) -> bool,
     ) -> Result<HarnessEvent, Failed> {
-        expect_matching(&mut self.events, deadline, pred)
-            .await
-            .map_err(|e| Failed::from(format!("waiting for {what}: {e}")))
+        checks::expect(&mut self.events, what, deadline, pred).await.map_err(Failed::from)
+    }
+
+    /// The device flashes, boots, sends a JoinRequest and is sent an accept.
+    /// Generous first deadline: the ELF transfer and flash alone take ~20 s.
+    async fn expect_join_answered(&mut self) -> Result<(), Failed> {
+        self.expect("JoinRequest", Duration::from_secs(120), |e| {
+            matches!(e, HarnessEvent::JoinRequestReceived { .. })
+        })
+        .await?;
+        self.expect("JoinAccept dispatch", Duration::from_secs(10), |e| {
+            matches!(e, HarnessEvent::JoinAcceptSent { .. })
+        })
+        .await?;
+        self.expect_tx_ack().await
+    }
+
+    async fn expect_tx_ack(&mut self) -> Result<(), Failed> {
+        self.expect("gateway TX_ACK", Duration::from_secs(10), |e| {
+            matches!(e, HarnessEvent::DownlinkAcked | HarnessEvent::DownlinkFailed { .. })
+        })
+        .await?;
+        Ok(())
     }
 }
 
-pub async fn join_ok(cx: &TestCx, device: &mut DeviceTest) -> Result<(), Failed> {
-    let mut net = Net::bind(cx, JoinPolicy::Accept, None, None).await?;
+/// How long a device may take to get a joined session's uplink through,
+/// join retries and their backoff included.
+const JOINED_UPLINK: Duration = Duration::from_secs(180);
 
-    // Flash + boot + first join attempt: generous deadline, the ELF transfer
-    // and flash alone take ~20 s.
+pub async fn join_ok(cx: &TestCx, device: &mut DeviceTest, region: Region) -> Result<(), Failed> {
+    let mut net = Net::bind(cx, NetworkConfig::new(region)).await?;
     device.start();
+    net.expect_join_answered().await?;
 
-    net.expect("JoinRequest", Duration::from_secs(120), |e| {
-        matches!(e, HarnessEvent::JoinRequestReceived { .. })
-    })
-    .await?;
-    net.expect("JoinAccept dispatch", Duration::from_secs(10), |e| {
-        matches!(e, HarnessEvent::JoinAcceptSent { .. })
-    })
-    .await?;
-    net.expect("gateway TX_ACK", Duration::from_secs(10), |e| {
-        matches!(e, HarnessEvent::DownlinkAcked | HarnessEvent::DownlinkFailed { .. })
-    })
-    .await?;
-
-    // The device test sends one uplink right after joining; it may need a
-    // couple of join attempts on a bad RF day, so allow for retries.
     let hb = net
-        .expect("decrypted heartbeat", Duration::from_secs(180), |e| {
+        .expect("decrypted heartbeat", JOINED_UPLINK, |e| {
             matches!(e, HarnessEvent::HeartbeatDecrypted { .. })
         })
         .await?;
-    let HarnessEvent::HeartbeatDecrypted { fcnt, fport, payload } = hb else { unreachable!() };
+    let HarnessEvent::HeartbeatDecrypted { fcnt, fport, payload, .. } = hb else { unreachable!() };
     if fcnt != 0 {
         return Err(format!("expected first frame of a fresh session, got FCnt {fcnt}").into());
     }
-    if fport != 1 {
-        return Err(format!("expected heartbeat on fport 1, got fport {fport}").into());
+    if fport != HEARTBEAT_FPORT {
+        return Err(format!("expected heartbeat on fport {HEARTBEAT_FPORT}, got {fport}").into());
     }
-    if payload != [0xC0, 0xFF, 0xEE, 0x01] {
+    if payload != HEARTBEAT {
         return Err(format!("unexpected heartbeat payload: {payload:02X?}").into());
     }
     // Device-side verdict (semihosting exit via probe-rs) is awaited by the
@@ -194,26 +204,21 @@ pub async fn join_ok(cx: &TestCx, device: &mut DeviceTest) -> Result<(), Failed>
 pub async fn join_never(
     cx: &TestCx,
     device: &mut DeviceTest,
+    region: Region,
     policy: JoinPolicy,
 ) -> Result<(), Failed> {
     let expect_accepts = matches!(policy, JoinPolicy::TamperMic);
-    let mut net = Net::bind(cx, policy, None, None).await?;
-
+    let config = NetworkConfig { policy, ..NetworkConfig::new(region) };
+    let mut net = Net::bind(cx, config).await?;
     device.start();
 
-    net.expect("JoinRequest", Duration::from_secs(120), |e| {
-        matches!(e, HarnessEvent::JoinRequestReceived { .. })
-    })
-    .await?;
     if expect_accepts {
         // The tampered accept must actually go out over the air for the
         // device-side rejection to mean anything.
-        net.expect("tampered JoinAccept dispatch", Duration::from_secs(10), |e| {
-            matches!(e, HarnessEvent::JoinAcceptSent { .. })
-        })
-        .await?;
-        net.expect("gateway TX_ACK", Duration::from_secs(10), |e| {
-            matches!(e, HarnessEvent::DownlinkAcked | HarnessEvent::DownlinkFailed { .. })
+        net.expect_join_answered().await?;
+    } else {
+        net.expect("JoinRequest", Duration::from_secs(120), |e| {
+            matches!(e, HarnessEvent::JoinRequestReceived { .. })
         })
         .await?;
     }
@@ -238,49 +243,23 @@ pub async fn join_never(
     Ok(())
 }
 
-/// Downlink used by the DLSettings scenarios (the device tests mirror these
-/// in tests-hil-fw*/tests/join.rs; change them together).
-const MAGIC_DOWNLINK: [u8; 3] = [0xBE, 0xEF, 0x42];
-const MAGIC_FPORT: u8 = 42;
-
-/// DLSettings variant driver (hardware validation for lora-rs PR #461): the
-/// JoinAccept carries nonstandard RX parameters and the harness answers
-/// heartbeats with a downlink timed/datarated per those parameters. The
-/// device-side verdict is receiving that downlink; a device that did not
-/// adopt the accept's DLSettings/RxDelay listens in the wrong window.
+/// DLSettings driver: the JoinAccept carries nonstandard RX parameters and
+/// the harness answers heartbeats with a downlink timed/datarated per those
+/// parameters. The device-side verdict is receiving that downlink; a device
+/// that did not adopt them listens in the wrong window.
 pub async fn join_dlsettings(
     cx: &TestCx,
     device: &mut DeviceTest,
-    params: JoinAcceptParams,
+    region: Region,
     window: RxWindow,
 ) -> Result<(), Failed> {
-    let uplink = UplinkResponse { payload: MAGIC_DOWNLINK.to_vec(), fport: MAGIC_FPORT, window };
-    let mut net = Net::bind(cx, JoinPolicy::Accept, Some(params), Some(uplink)).await?;
-
+    let mut net = Net::bind(cx, dl_settings(region, window)).await?;
     device.start();
+    net.expect_join_answered().await?;
 
-    net.expect("JoinRequest", Duration::from_secs(120), |e| {
-        matches!(e, HarnessEvent::JoinRequestReceived { .. })
-    })
-    .await?;
-    net.expect("JoinAccept dispatch", Duration::from_secs(10), |e| {
-        matches!(e, HarnessEvent::JoinAcceptSent { .. })
-    })
-    .await?;
-    net.expect("decrypted heartbeat", Duration::from_secs(180), |e| {
-        matches!(e, HarnessEvent::HeartbeatDecrypted { .. })
-    })
-    .await?;
-    net.expect("data downlink scheduled", Duration::from_secs(10), |e| {
+    net.expect("data downlink scheduled", JOINED_UPLINK, |e| {
         matches!(e, HarnessEvent::DataDownlinkScheduled { .. })
     })
     .await?;
-    net.expect("gateway TX_ACK for data downlink", Duration::from_secs(10), |e| {
-        matches!(e, HarnessEvent::DownlinkAcked | HarnessEvent::DownlinkFailed { .. })
-    })
-    .await?;
-
-    // Device-side verdict: it received and verified the magic downlink;
-    // awaited by the suite after this body returns.
-    Ok(())
+    net.expect_tx_ack().await
 }

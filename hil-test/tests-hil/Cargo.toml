@@ -26,7 +26,19 @@ lora-modulation = "0.1.5"
 # dependency because the relay pump lives in the fixture lib.
 banc-host = "0.0.6"
 lora-hil-relay-icd = { path = "../relay-icd" }
+lora-hil-device-steps = { path = "../device-steps" }
 anyhow = "1"
+
+[dev-dependencies]
+# The simulation runs the real device stack against the network fixture.
+lorawan-device = { path = "../../lorawan-device" }
+tokio = { version = "1.53.1", features = ["test-util"] }
+rand_core = "0.6"
+embedded-hal-async = "1.0.0"
+
+# The scenarios without a rig: device-steps over a simulated radio.
+[[test]]
+name = "simulation"
 
 # banc runner: runtime self-skip off-rig, cross-process rig lock, evidence
 # attached to failures.
