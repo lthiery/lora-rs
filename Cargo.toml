@@ -17,6 +17,7 @@ exclude = [
     "hil-test/tests-hil",
     "hil-test/tests-hil-fw",
     "hil-test/tests-hil-fw-l072",
+    "hil-test/tests-hil-fw-lr1110",
     "hil-test/relay-icd",
     "hil-test/device-steps",
 ]

@@ -51,5 +51,9 @@ name = "scenarios_l072"
 harness = false
 
 [[test]]
+name = "scenarios_lr1110"
+harness = false
+
+[[test]]
 name = "scenarios_e5"
 harness = false
