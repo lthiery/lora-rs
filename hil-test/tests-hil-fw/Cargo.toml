@@ -48,6 +48,14 @@ embedded-hal = { version = "1.0.0" }
 embedded-hal-async = { version = "1.0.0" }
 embedded-hal-bus = { version = "0.3", features = ["async"] }
 
+# Exactly one board and one region.
+[features]
+default = ["nucleo-wl55jc", "us915"]
+nucleo-wl55jc = []
+wio-e5-mini = []
+us915 = []
+eu868 = []
+
 [lib]
 test = false
 harness = false

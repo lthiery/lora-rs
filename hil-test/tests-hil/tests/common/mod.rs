@@ -1,7 +1,8 @@
 //! Shared machinery for the paired-scenario suites: the network-side fixture
 //! wrapper (`Net`) and the scenario drivers. Each bench DUT gets its own thin
 //! suite binary (scenarios.rs = NUCLEO-WL55JC, scenarios_l072.rs =
-//! B-L072Z-LRWAN1) registering the same drivers against its firmware crate.
+//! B-L072Z-LRWAN1, scenarios_e5.rs = Wio-E5 mini) registering the same
+//! drivers against its firmware crate.
 
 use banc_host::{DeviceSuite, DeviceTest, Failed, Rig, TestCx};
 use lora_hil_device_steps::{HEARTBEAT, HEARTBEAT_FPORT};
@@ -9,7 +10,7 @@ use lora_hil_harness::Harness;
 use lora_hil_harness::checks::{self, Events};
 use lora_hil_harness::network::{HarnessEvent, JoinPolicy, NetworkConfig, RxWindow};
 use lora_hil_harness::region::Region;
-use lora_hil_harness::scenarios::dl_settings;
+use lora_hil_harness::scenarios::{ChannelPlan, dl_settings};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -262,4 +263,18 @@ pub async fn join_dlsettings(
     })
     .await?;
     net.expect_tx_ack().await
+}
+
+/// EU868 channel plan driver: the network changes the device's channels and
+/// watches where its uplinks go.
+#[allow(dead_code, reason = "each suite binary compiles this module; only EU868 ones use it")]
+pub async fn channel_plan(
+    cx: &TestCx,
+    device: &mut DeviceTest,
+    plan: ChannelPlan,
+) -> Result<(), Failed> {
+    let mut net = Net::bind(cx, plan.network()).await?;
+    device.start();
+    net.expect_join_answered().await?;
+    plan.verdict(&mut net.events, JOINED_UPLINK).await.map_err(Failed::from)
 }
