@@ -39,6 +39,7 @@ jobs:
             hil-test/tests-hil
             hil-test/tests-hil-fw
             hil-test/tests-hil-fw-l072
+            hil-test/tests-hil-fw-lr1110
 
       # probe-rs with the remote feature (release binaries omit it).
       - name: Cache probe-rs
@@ -94,7 +95,13 @@ jobs:
           probe = "0483:374b:066EFF495351677867143312"
           probe_host = "ws://127.0.0.1:3000"
           token_file = "/home/runner/.config/lora-hil/probe-rs-token"
-          params = { connect_under_reset = true }
+
+          [[target]]
+          name = "lr1110"
+          chip = "STM32L476RGTx"
+          probe = "0483:374b:066AFF313656393143013410"
+          probe_host = "ws://127.0.0.1:3000"
+          token_file = "/home/runner/.config/lora-hil/probe-rs-token"
           EOF
 
       - name: Preflight rig reachability
@@ -115,8 +122,10 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cd "$GITHUB_WORKSPACE/hil-test/tests-hil"
-          # One DUT at a time: both suites drive the same gateway and bind
+          # One DUT at a time: the suites drive the same gateway and bind
           # :1730, so they run sequentially in a single job. scenarios = the
-          # WL55 DUT, scenarios_l072 = the B-L072Z (SX1276).
+          # WL55 DUT, scenarios_l072 = the B-L072Z (SX1276), scenarios_lr1110
+          # = the NUCLEO-L476RG with the LR1110 shield.
           cargo test --locked --test scenarios -- --test-threads 1
           cargo test --locked --test scenarios_l072 -- --test-threads 1
+          cargo test --locked --test scenarios_lr1110 -- --test-threads 1
