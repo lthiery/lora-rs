@@ -469,6 +469,21 @@ async fn test_set_irq_params_tx() {
 }
 
 #[tokio::test]
+async fn test_set_dio_irq_params() {
+    use crate::lr1110::IrqMask;
+    // Distinct masks pin the DIO9-then-DIO11 argument order
+    let mut reference_radio = reference();
+    reference_radio.set_dio_irq_params(IrqMask::RttofExchValid.value(), IrqMask::TxDone.value());
+
+    let mut radio = get_lr1110();
+    radio
+        .set_dio_irq_params(IrqMask::RttofExchValid.value(), IrqMask::TxDone.value())
+        .await
+        .unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
 async fn test_clear_irq_status() {
     let mut reference_radio = reference();
     reference_radio.clear_irq_status(0xFFFFFFFF);

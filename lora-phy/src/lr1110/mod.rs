@@ -1011,6 +1011,25 @@ where
         self.write_command(&cmd).await
     }
 
+    /// Enable the given IRQ masks and route them to the DIO9 and DIO11 pins
+    /// (an OR of `IrqMask` values per pin)
+    pub async fn set_dio_irq_params(&mut self, dio9_mask: u32, dio11_mask: u32) -> Result<(), RadioError> {
+        let opcode = SystemOpCode::SetDioIrqParams.bytes();
+        let cmd = [
+            opcode[0],
+            opcode[1],
+            (dio9_mask >> 24) as u8,
+            (dio9_mask >> 16) as u8,
+            (dio9_mask >> 8) as u8,
+            dio9_mask as u8,
+            (dio11_mask >> 24) as u8,
+            (dio11_mask >> 16) as u8,
+            (dio11_mask >> 8) as u8,
+            dio11_mask as u8,
+        ];
+        self.write_command(&cmd).await
+    }
+
     /// Get the system version (hardware version, chip type, firmware version)
     ///
     /// Returns version information useful for identifying the chip and
