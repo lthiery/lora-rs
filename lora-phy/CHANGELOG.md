@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+- lr1110: Add the RTToF (ranging) commands (`rttof_set_address`, `rttof_set_request_address`, `rttof_set_rx_tx_delay`, `rttof_set_parameters`, `rttof_get_raw_result`), `set_packet_type`, and the `rttof_distance_raw_to_meter` and `rttof_rssi_raw_to_value` conversions
 - Breaking: lorawan-radio: `PhyRxTx::tx` returns `Result<(), _>`, following lorawan-device
 - lorawan-radio: Add `RadioKind::MODULATION_SUPPORT` (LoRa only on every chip for now), passed on to the LoRaWAN stack
 - Breaking: lorawan-radio: `lorawan_radio::Error` gains `UnsupportedModulation`, returned for an FSK or LR-FHSS configuration

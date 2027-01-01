@@ -1410,3 +1410,34 @@ impl Default for SetDioAsRfSwitchParams {
         }
     }
 }
+
+/// RTToF (ranging) OpCodes. These live in the radio command space but form
+/// their own module in the reference driver (lr11xx_rttof.c).
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+pub enum RttofOpCode {
+    SetAddress = 0x021C,
+    SetRequestAddress = 0x021D,
+    GetResult = 0x021E,
+    SetRxTxDelay = 0x021F,
+    SetParameters = 0x0228,
+}
+
+impl RttofOpCode {
+    pub fn bytes(self) -> [u8; 2] {
+        let val = self as u16;
+        [(val >> 8) as u8, (val & 0xFF) as u8]
+    }
+}
+
+/// Result items retrievable on the manager after an RTToF exchange
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
+pub enum RttofResultType {
+    /// Raw distance count, convertible with `rttof_distance_raw_to_meter`
+    Raw = 0x00,
+    /// RSSI of the exchange, convertible with `rttof_rssi_raw_to_value`
+    Rssi = 0x01,
+}
+/// Length in bytes of an RTToF result item
+pub const RTTOF_RESULT_LENGTH: usize = 4;

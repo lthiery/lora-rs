@@ -31,6 +31,8 @@ pub use radio_kind_params::{
 };
 // RegMem (Register/Memory) types
 pub use radio_kind_params::{REGMEM_BUFFER_SIZE_MAX, REGMEM_MAX_READ_WRITE_WORDS, RegMemOpCode};
+// RTToF (ranging) types
+pub use radio_kind_params::{PacketType, RTTOF_RESULT_LENGTH, RttofOpCode, RttofResultType};
 // GFSK types
 pub use radio_kind_params::{
     GFSK_DEFAULT_SYNC_WORD, GFSK_SYNC_WORD_MAX_LENGTH, GfskAddressFiltering, GfskBandwidth, GfskCrcType, GfskDcFree,
@@ -1551,6 +1553,86 @@ where
     }
 
     // =========================================================================
+    // RTToF (ranging) Functions (from SWDR001 lr11xx_rttof.c)
+    // =========================================================================
+
+    /// Select the radio packet engine. `init_lora` selects LoRa; RTToF
+    /// ranging switches to [`PacketType::Rttof`] and back.
+    pub async fn set_packet_type(&mut self, packet_type: PacketType) -> Result<(), RadioError> {
+        let opcode = RadioOpCode::SetPktType.bytes();
+        self.write_command(&[opcode[0], opcode[1], packet_type.value()]).await
+    }
+
+    /// Set the address this device answers to as an RTToF subordinate.
+    /// Incoming requests are compared over `check_length` bytes (LSB first,
+    /// 1..=4); non-matching requests are discarded.
+    pub async fn rttof_set_address(&mut self, address: u32, check_length: u8) -> Result<(), RadioError> {
+        let opcode = RttofOpCode::SetAddress.bytes();
+        self.write_command(&[
+            opcode[0],
+            opcode[1],
+            (address >> 24) as u8,
+            (address >> 16) as u8,
+            (address >> 8) as u8,
+            address as u8,
+            check_length,
+        ])
+        .await
+    }
+
+    /// Set the subordinate address carried by RTToF requests this device
+    /// sends as a manager
+    pub async fn rttof_set_request_address(&mut self, request_address: u32) -> Result<(), RadioError> {
+        let opcode = RttofOpCode::SetRequestAddress.bytes();
+        self.write_command(&[
+            opcode[0],
+            opcode[1],
+            (request_address >> 24) as u8,
+            (request_address >> 16) as u8,
+            (request_address >> 8) as u8,
+            request_address as u8,
+        ])
+        .await
+    }
+
+    /// Set the calibration value compensating the transceiver's RX/TX delay,
+    /// which depends on the bandwidth and spreading factor in use. Manager
+    /// and subordinate must be configured with the same value.
+    pub async fn rttof_set_rx_tx_delay(&mut self, delay_indicator: u32) -> Result<(), RadioError> {
+        let opcode = RttofOpCode::SetRxTxDelay.bytes();
+        self.write_command(&[
+            opcode[0],
+            opcode[1],
+            (delay_indicator >> 24) as u8,
+            (delay_indicator >> 16) as u8,
+            (delay_indicator >> 8) as u8,
+            delay_indicator as u8,
+        ])
+        .await
+    }
+
+    /// Set the number of symbols in subordinate responses; 15 is the
+    /// recommended accuracy/power balance. Manager and subordinate must be
+    /// configured with the same value.
+    pub async fn rttof_set_parameters(&mut self, nb_symbols: u8) -> Result<(), RadioError> {
+        let opcode = RttofOpCode::SetParameters.bytes();
+        self.write_command(&[opcode[0], opcode[1], 0x00, nb_symbols]).await
+    }
+
+    /// Read an RTToF result item; manager-only, valid once the exchange has
+    /// terminated (`IrqMask::RttofExchValid`)
+    pub async fn rttof_get_raw_result(
+        &mut self,
+        result_type: RttofResultType,
+    ) -> Result<[u8; RTTOF_RESULT_LENGTH], RadioError> {
+        let opcode = RttofOpCode::GetResult.bytes();
+        let mut rbuffer = [0u8; RTTOF_RESULT_LENGTH];
+        self.read_command(&[opcode[0], opcode[1], result_type as u8], &mut rbuffer)
+            .await?;
+        Ok(rbuffer)
+    }
+
+    // =========================================================================
     // Bootloader Functions (from SWDR001 lr11xx_bootloader.c)
     // =========================================================================
 
@@ -2528,6 +2610,33 @@ where
 
         self.interpret_irq_flags(irq_flags, radio_mode)
     }
+}
+
+/// Convert a raw RTToF distance result (`RttofResultType::Raw`) to meters.
+/// The result is a 24-bit two's-complement count scaled by the ranging
+/// bandwidth; RTToF supports only 125, 250 and 500 kHz.
+pub fn rttof_distance_raw_to_meter(bandwidth: Bandwidth, raw: &[u8; RTTOF_RESULT_LENGTH]) -> Result<i32, RadioError> {
+    let bw_scaling: i32 = match bandwidth {
+        Bandwidth::_500KHz => 1,
+        Bandwidth::_250KHz => 2,
+        Bandwidth::_125KHz => 4,
+        _ => return Err(RadioError::UnavailableBandwidth),
+    };
+    let raw_distance = ((raw[0] as u32) << 24) | ((raw[1] as u32) << 16) | ((raw[2] as u32) << 8) | (raw[3] as u32);
+    // sign-extend the 24-bit count
+    let mut counts = raw_distance as i32;
+    if raw_distance >= 1 << 23 {
+        counts -= 1 << 24;
+    }
+    // Widened: the reference computes `300 * scaling * counts` in int, which
+    // overflows (UB) beyond ~1.7M counts. The final value always fits an i32.
+    Ok((300 * bw_scaling as i64 * counts as i64 / 4096) as i32)
+}
+
+/// Convert a raw RTToF RSSI result (`RttofResultType::Rssi`) to dBm
+pub fn rttof_rssi_raw_to_value(raw: &[u8; RTTOF_RESULT_LENGTH]) -> i8 {
+    // only the last byte is meaningful
+    -((raw[3] >> 1) as i8)
 }
 
 #[cfg(test)]

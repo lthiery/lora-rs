@@ -9,6 +9,7 @@ use fixtures::{
     Delayer, TestFixture, get_lr1110, get_lr1110_boosted, get_lr1110_dcdc_tcxo, get_lr1110_hf, get_lr1110_lp,
 };
 
+use crate::lr1110::{PacketType, RttofResultType, rttof_distance_raw_to_meter, rttof_rssi_raw_to_value};
 use crate::mod_params::{RadioMode, RxMode};
 use crate::mod_traits::RadioKind;
 use lora_modulation::{Bandwidth, CodingRate, SpreadingFactor};
@@ -1042,4 +1043,139 @@ async fn test_regmem() {
     assert_eq!(our_words, words);
     assert_eq!(our_mem, c_mem);
     assert_eq!(our_mem, mem);
+}
+
+#[tokio::test]
+async fn test_set_packet_type() {
+    let mut reference_radio = reference();
+    reference_radio.set_pkt_type(sys::lr11xx_radio_pkt_type_t_LR11XX_RADIO_PKT_TYPE_RTTOF);
+
+    let mut radio = get_lr1110();
+    radio.set_packet_type(PacketType::Rttof).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
+async fn test_rttof_set_address() {
+    let mut reference_radio = reference();
+    reference_radio.rttof_set_address(0xCAFE_F00D, 4);
+
+    let mut radio = get_lr1110();
+    radio.rttof_set_address(0xCAFE_F00D, 4).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
+async fn test_rttof_set_request_address() {
+    let mut reference_radio = reference();
+    reference_radio.rttof_set_request_address(0x0000_0019);
+
+    let mut radio = get_lr1110();
+    radio.rttof_set_request_address(0x0000_0019).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
+async fn test_rttof_set_rx_tx_delay() {
+    let mut reference_radio = reference();
+    reference_radio.rttof_set_rx_tx_delay_indicator(0x0001_2345);
+
+    let mut radio = get_lr1110();
+    radio.rttof_set_rx_tx_delay(0x0001_2345).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
+async fn test_rttof_set_parameters() {
+    let mut reference_radio = reference();
+    reference_radio.rttof_set_parameters(15);
+
+    let mut radio = get_lr1110();
+    radio.rttof_set_parameters(15).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[tokio::test]
+async fn test_rttof_get_raw_result() {
+    let mut reference_radio = reference();
+    let (_, c_raw) = reference_radio
+        .rttof_get_raw_result(smtc_modem_cores::sys::lr11xx_rttof_result_type_e::LR11XX_RTTOF_RESULT_TYPE_RAW);
+
+    let mut radio = get_lr1110();
+    radio
+        .intf
+        .spi
+        .prime_read(&[0x02, 0x1E, 0x00], &[0x00, 0x12, 0x34, 0x56]);
+    let raw = radio.rttof_get_raw_result(RttofResultType::Raw).await.unwrap();
+    // both drivers clock the same command + read transactions; the canned
+    // response reaches only ours (the reference fixture is unprimed)
+    assert_eq!(radio.intf.spi.ops, reference_radio.inner.ops);
+    assert_eq!(raw, [0x00, 0x12, 0x34, 0x56]);
+    assert_eq!(c_raw, [0, 0, 0, 0]);
+
+    let mut reference_radio = reference();
+    reference_radio
+        .rttof_get_raw_result(smtc_modem_cores::sys::lr11xx_rttof_result_type_e::LR11XX_RTTOF_RESULT_TYPE_RSSI);
+
+    let mut radio = get_lr1110();
+    radio.rttof_get_raw_result(RttofResultType::Rssi).await.unwrap();
+    assert_eq!(radio.intf.spi, reference_radio.inner);
+}
+
+#[test]
+fn test_rttof_distance_conversion_parity() {
+    let bws = [
+        (Bandwidth::_125KHz, sys::lr11xx_radio_lora_bw_t_LR11XX_RADIO_LORA_BW_125),
+        (Bandwidth::_250KHz, sys::lr11xx_radio_lora_bw_t_LR11XX_RADIO_LORA_BW_250),
+        (Bandwidth::_500KHz, sys::lr11xx_radio_lora_bw_t_LR11XX_RADIO_LORA_BW_500),
+    ];
+    // positive, truncating-division, negative (24-bit two's complement),
+    // and the largest magnitudes where the reference's `300 * scaling *
+    // counts` int multiplication does not overflow (beyond ~1.7M counts the
+    // C is UB and wraps; ours computes wide, so parity ends there)
+    let raws = [
+        [0x00, 0x00, 0x10, 0x00],
+        [0x00, 0x00, 0x00, 0x01],
+        [0x00, 0xFF, 0xFF, 0xF0],
+        [0x00, 0x1B, 0x00, 0x00],
+        [0x00, 0xE5, 0x00, 0x00],
+    ];
+    for (bw, c_bw) in bws {
+        for raw in &raws {
+            assert_eq!(
+                rttof_distance_raw_to_meter(bw, raw).unwrap(),
+                smtc_modem_cores::lr11xx::rttof_distance_raw_to_meter(c_bw, raw),
+                "bw {bw:?} raw {raw:02X?}"
+            );
+        }
+    }
+    // spot value: 4096 counts = 300 m at the BW500 scaling
+    assert_eq!(rttof_distance_raw_to_meter(Bandwidth::_500KHz, &raws[0]).unwrap(), 300);
+    // the 24-bit extremes are past the reference's overflow point; ours
+    // stays mathematically correct
+    assert_eq!(
+        rttof_distance_raw_to_meter(Bandwidth::_125KHz, &[0x00, 0x7F, 0xFF, 0xFF]).unwrap(),
+        2_457_599
+    );
+    assert_eq!(
+        rttof_distance_raw_to_meter(Bandwidth::_125KHz, &[0x00, 0x80, 0x00, 0x00]).unwrap(),
+        -2_457_600
+    );
+    assert!(matches!(
+        rttof_distance_raw_to_meter(Bandwidth::_62KHz, &raws[0]),
+        Err(crate::mod_params::RadioError::UnavailableBandwidth)
+    ));
+}
+
+#[test]
+fn test_rttof_rssi_conversion_parity() {
+    for last in [0u8, 1, 80, 127, 255] {
+        let raw = [0, 0, 0, last];
+        assert_eq!(
+            rttof_rssi_raw_to_value(&raw),
+            smtc_modem_cores::lr11xx::rttof_rssi_raw_to_value(&raw),
+            "last byte {last}"
+        );
+    }
+    assert_eq!(rttof_rssi_raw_to_value(&[0, 0, 0, 80]), -40);
 }
