@@ -87,7 +87,13 @@ where
 {
     loop {
         match device.join(mode).await {
-            Ok(JoinResponse::JoinSuccess) => return Ok(true),
+            // A Class C completion that is deferred or timed out still
+            // leaves the session established.
+            Ok(
+                JoinResponse::JoinSuccess
+                | JoinResponse::CompletionDeferred(_)
+                | JoinResponse::JoinTimeout,
+            ) => return Ok(true),
             Ok(JoinResponse::NoJoinAccept) => return Ok(false),
             Ok(JoinResponse::DutyCycleBackoff(remaining_ms)) => {
                 info!("join backoff: {} ms", remaining_ms);
